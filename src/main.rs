@@ -28,7 +28,9 @@ fn describe_battery_status(ac_line_status: u8, flag: u8) -> String {
     }
 
     let mut levels = Vec::new();
-    if flag & 1 != 0 {
+    if flag == 0 {
+        levels.push("Normal 33%-66%");
+    } else if flag & 1 != 0 {
         levels.push("High");
     }
     if flag & 2 != 0 {
@@ -48,7 +50,6 @@ fn describe_battery_status(ac_line_status: u8, flag: u8) -> String {
     } else {
         match ac_line_status {
             0 => Some("Discharging"),
-            1 if levels.is_empty() => Some("On AC power"),
             1 => None,
             _ => Some("Unknown"),
         }
@@ -107,13 +108,16 @@ mod tests {
     #[test]
     fn describes_battery_status_using_flags_and_ac_line() {
         assert_eq!(describe_battery_status(1, 1), "High");
-        assert_eq!(describe_battery_status(1, 0), "On AC power");
-        assert_eq!(describe_battery_status(0, 0), "Discharging");
+        assert_eq!(describe_battery_status(1, 0), "Normal 33%-66%");
+        assert_eq!(
+            describe_battery_status(0, 0),
+            "Discharging (Normal 33%-66%)"
+        );
+        assert_eq!(describe_battery_status(255, 0), "Unknown (Normal 33%-66%)");
         assert_eq!(describe_battery_status(0, 2), "Discharging (Low)");
         assert_eq!(describe_battery_status(0, 4), "Discharging (Critical)");
         assert_eq!(describe_battery_status(1, 8), "Charging");
         assert_eq!(describe_battery_status(0, 10), "Charging (Low)");
-        assert_eq!(describe_battery_status(255, 0), "Unknown");
         assert_eq!(describe_battery_status(255, 1), "Unknown (High)");
         assert_eq!(describe_battery_status(1, 128), "No battery");
         assert_eq!(describe_battery_status(1, 255), "Unknown");
