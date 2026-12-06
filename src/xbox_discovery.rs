@@ -293,23 +293,142 @@ fn optional_string(object: &serde_json::Map<String, Value>, field: &str) -> Opti
         .map(str::to_owned)
 }
 
-fn is_valid_package_family_name(value: &str) -> bool {
+pub(crate) fn is_valid_package_family_name(value: &str) -> bool {
+    if value.bytes().filter(|byte| *byte == b'_').count() != 1 {
+        return false;
+    }
+
     let Some((package_name, publisher_id)) = value.split_once('_') else {
         return false;
     };
 
-    !package_name.is_empty()
+    let package_name_bytes = package_name.as_bytes();
+    let package_name_lowercase = package_name.to_ascii_lowercase();
+    const RESERVED_NAMES: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let is_reserved = RESERVED_NAMES.iter().any(|reserved| {
+        package_name_lowercase == *reserved
+            || package_name_lowercase
+                .strip_prefix(reserved)
+                .is_some_and(|remainder| remainder.starts_with('.'))
+    });
+    let package_name_is_valid = (3..=50).contains(&package_name_bytes.len())
+        && package_name_bytes.last() != Some(&b'.')
+        && !is_reserved
+        && !package_name_lowercase.starts_with("xn--")
+        && !package_name_lowercase.contains(".xn--")
+        && package_name_bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+
+    package_name_is_valid
         && publisher_id.len() == 13
-        && publisher_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric())
+        && publisher_id.as_bytes().iter().all(|byte| {
+            matches!(
+                byte.to_ascii_lowercase(),
+                b'a'..=b'h' | b'j'..=b'k' | b'm'..=b'n' | b'p'..=b't' | b'v'..=b'z' | b'0'..=b'9'
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use std::io;
 
-    use super::{CommandOutput, parse_discovery_json, report_from_command_result};
+    use super::{
+        CommandOutput, is_valid_package_family_name, parse_discovery_json,
+        report_from_command_result,
+    };
+
+    fn family_name(package_name: &str, publisher_id: &str) -> String {
+        format!("{package_name}_{publisher_id}")
+    }
+
+    #[test]
+    fn accepts_uppercase_and_lowercase_crockford_publisher_ids() {
+        assert!(is_valid_package_family_name(&family_name(
+            "Example",
+            "ABCDEFGHJKMNP"
+        )));
+        assert!(is_valid_package_family_name(&family_name(
+            "Example",
+            "abcdefghjkmnp"
+        )));
+    }
+
+    #[test]
+    fn rejects_each_prohibited_crockford_publisher_letter() {
+        for prohibited in ['i', 'I', 'l', 'L', 'o', 'O', 'u', 'U'] {
+            let mut publisher_id = vec!['A'; 13];
+            publisher_id[6] = prohibited;
+            let publisher_id: String = publisher_id.into_iter().collect();
+
+            assert!(
+                !is_valid_package_family_name(&family_name("Example", &publisher_id)),
+                "accepted prohibited publisher character {prohibited}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_package_names_and_reserved_name_prefixes() {
+        let reserved_names = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            "con", "PrN",
+        ];
+        for package_name in reserved_names {
+            assert!(
+                !is_valid_package_family_name(&family_name(package_name, "1234567890123")),
+                "accepted reserved package name {package_name}"
+            );
+        }
+
+        for package_name in ["CON.txt", "com1.driver", "AUX.data", "lpt9.device"] {
+            assert!(
+                !is_valid_package_family_name(&family_name(package_name, "1234567890123")),
+                "accepted reserved-name prefix {package_name}"
+            );
+        }
+
+        assert!(is_valid_package_family_name(&family_name(
+            "ConsoleApp",
+            "1234567890123"
+        )));
+    }
+
+    #[test]
+    fn rejects_xn_dash_prefix_and_occurrences() {
+        for package_name in [
+            "xn--example",
+            "XN--example",
+            "Example.xn--label",
+            "Example.XN--label",
+        ] {
+            assert!(
+                !is_valid_package_family_name(&family_name(package_name, "1234567890123")),
+                "accepted punycode-like package name {package_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_consecutive_periods_in_package_names() {
+        assert!(is_valid_package_family_name(&family_name(
+            "Example..Game",
+            "1234567890123"
+        )));
+    }
+
+    #[test]
+    fn rejects_package_names_ending_with_a_period() {
+        assert!(!is_valid_package_family_name(&family_name(
+            "Example.",
+            "1234567890123"
+        )));
+    }
 
     fn candidate_json(
         family_name: &str,
@@ -402,6 +521,58 @@ mod tests {
 
         assert!(report.candidates.is_empty());
         assert_eq!(report.warnings.len(), 4);
+    }
+
+    #[test]
+    fn skips_package_family_names_with_whitespace_or_invalid_punctuation() {
+        let json = format!(
+            r#"{{"candidates":[{},{},{},{}]}}"#,
+            candidate_json("Bad Name_1234567890123", "Whitespace", None, None),
+            candidate_json("Bad!Name_1234567890123", "Punctuation", None, None),
+            candidate_json("Bad_Name_1234567890123", "Extra Separator", None, None),
+            candidate_json("Valid-Name_1234567890123", "Valid", None, None)
+        );
+
+        let report = parse_discovery_json(&json).unwrap();
+
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].package_name, "Valid");
+        assert_eq!(report.warnings.len(), 3);
+    }
+
+    #[test]
+    fn warns_when_json_warnings_field_has_the_wrong_type() {
+        let report =
+            parse_discovery_json(r#"{"candidates":[],"warnings":"not an array"}"#).unwrap();
+
+        assert!(report.candidates.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("invalid warnings field"));
+    }
+
+    #[test]
+    fn ignores_incorrect_json_types_for_optional_candidate_fields() {
+        let json = r#"{"candidates":[{
+            "package_family_name":"Example_1234567890123",
+            "package_name":"Example",
+            "display_name":42,
+            "publisher":[],
+            "publisher_display_name":false,
+            "package_full_name":{},
+            "version":true,
+            "installation_dir":17
+        }]}"#;
+
+        let report = parse_discovery_json(json).unwrap();
+        let candidate = &report.candidates[0];
+
+        assert_eq!(candidate.display_name, "Example");
+        assert_eq!(candidate.publisher, None);
+        assert_eq!(candidate.publisher_display_name, None);
+        assert_eq!(candidate.package_full_name, None);
+        assert_eq!(candidate.version, None);
+        assert_eq!(candidate.installation_dir, None);
+        assert!(report.warnings.is_empty());
     }
 
     #[test]

@@ -2,10 +2,19 @@ use std::io;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::core::GUID;
 
+mod app_ui;
 #[allow(dead_code)]
 mod epic_discovery;
 #[allow(dead_code)]
+mod game_application;
+#[allow(dead_code)]
 mod game_library;
+#[allow(dead_code)]
+mod game_manager;
+#[allow(dead_code)]
+mod game_picker;
+#[allow(dead_code)]
+mod launcher_detection;
 #[allow(dead_code)]
 mod steam_discovery;
 #[allow(dead_code)]
@@ -278,7 +287,15 @@ fn describe_battery_status(ac_line_status: u8, flag: u8) -> String {
     description
 }
 
-fn main() {
+fn main() -> eframe::Result<()> {
+    let game_picker_application = match game_application::load_and_discover_game_picker() {
+        Ok(application) => application,
+        Err(error) => {
+            eprintln!("Failed to load and update game library: {error}");
+            std::process::exit(1);
+        }
+    };
+
     match get_system_power_status() {
         Ok(status) => {
             println!("System power status");
@@ -300,17 +317,13 @@ fn main() {
                     "  Configured {power_source} power mode: {}",
                     describe_power_mode(&guid)
                 ),
-                Err(error) => {
-                    eprintln!("Failed to retrieve configured power mode: {error}");
-                    std::process::exit(1);
-                }
+                Err(error) => eprintln!("Failed to retrieve configured power mode: {error}"),
             }
         }
-        Err(error) => {
-            eprintln!("Failed to retrieve system power status: {error}");
-            std::process::exit(1);
-        }
+        Err(error) => eprintln!("Failed to retrieve system power status: {error}"),
     }
+
+    app_ui::run(game_picker_application)
 }
 
 #[cfg(test)]
