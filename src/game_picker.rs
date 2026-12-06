@@ -44,6 +44,10 @@ impl GamePicker {
             .collect()
     }
 
+    pub fn selected_game_entries(&self) -> Vec<GameEntry> {
+        self.library.selected_games().into_iter().cloned().collect()
+    }
+
     pub fn select_game(&mut self, id: &GameId) -> io::Result<bool> {
         self.library.select_game(id)
     }
@@ -300,6 +304,20 @@ mod tests {
         assert!(picker.deselect_game(&id));
         assert!(!picker.is_selected(&id));
         assert!(picker.selected_games().is_empty());
+    }
+
+    #[test]
+    fn selected_game_entries_returns_only_selected_entries() {
+        let selected = game(GameId::SteamAppId(123), "Selected", GameSource::Steam);
+        let selected_id = selected.id.clone();
+        let unselected = game(GameId::SteamAppId(456), "Unselected", GameSource::Steam);
+        let mut library = GameLibrary::default();
+        library.add_or_update_game(selected.clone());
+        library.add_or_update_game(unselected);
+        library.select_game(&selected_id).unwrap();
+        let picker = GamePicker::new(library);
+
+        assert_eq!(picker.selected_game_entries(), vec![selected]);
     }
 
     #[test]

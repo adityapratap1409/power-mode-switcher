@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::game_library::{GameEntry, GameLibrary};
+use crate::game_library::{GameEntry, GameId, GameLibrary};
 use crate::game_manager::{self, GameManagerReport};
 use crate::game_picker::GamePicker;
 
@@ -18,6 +18,16 @@ impl GamePickerApplication {
 
     pub fn selected_games(&self) -> Vec<crate::game_picker::GamePickerItem> {
         self.picker.selected_games()
+    }
+
+    #[cfg(windows)]
+    pub fn detect_running_selected_games(&self) -> io::Result<Vec<GameId>> {
+        let selected_games = self.picker.selected_game_entries();
+        let processes = crate::process_detection::enumerate_running_processes()?;
+        Ok(crate::process_detection::match_running_games(
+            &selected_games,
+            &processes,
+        ))
     }
 
     pub fn is_game_selected(&self, id: &crate::game_library::GameId) -> bool {
