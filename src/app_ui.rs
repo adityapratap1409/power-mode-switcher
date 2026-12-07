@@ -17,9 +17,13 @@ use crate::power_application::{
 #[cfg(windows)]
 use crate::power_coordinator::PowerCoordinator;
 #[cfg(windows)]
-use crate::power_management::{PowerDecision, get_system_power_status};
+use crate::power_management::{
+    PowerDecision, describe_power_mode_guid, describe_power_plan_guid, get_system_power_status,
+};
 #[cfg(all(windows, not(test)))]
 use crate::windows_power_backend::WindowsPowerSettingsBackend;
+#[cfg(windows)]
+use windows_sys::core::GUID;
 
 #[cfg(all(windows, not(test)))]
 type AppPowerSettingsBackend = WindowsPowerSettingsBackend;
@@ -29,8 +33,93 @@ type AppPowerSettingsBackend = tests::MockPowerSettingsBackend;
 const TWO_COLUMN_MIN_WIDTH: f32 = 960.0;
 const WIDE_COLUMN_GAP_MIN: f32 = 20.0;
 const WIDE_COLUMN_GAP_MAX: f32 = 28.0;
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SettingReadState {
+    latest_value: Option<GUID>,
+    latest_error: Option<String>,
+}
+
+#[cfg(windows)]
+impl SettingReadState {
+    fn record(&mut self, result: io::Result<GUID>) {
+        match result {
+            Ok(value) => {
+                self.latest_value = Some(value);
+                self.latest_error = None;
+            }
+            Err(error) => {
+                self.latest_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn display(&self, describe: impl FnOnce(&GUID) -> String) -> String {
+        match (&self.latest_value, &self.latest_error) {
+            (Some(value), Some(_)) => {
+                format!("{} (stale; refresh failed)", describe(value))
+            }
+            (Some(value), None) => describe(value),
+            (None, Some(_)) => "Unavailable (refresh failed)".to_owned(),
+            (None, None) => "Waiting for first reading".to_owned(),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ActualPowerSettingsReadings {
+    active_power_plan: SettingReadState,
+    ac_power_mode: SettingReadState,
+    dc_power_mode: SettingReadState,
+    last_refresh: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessScanStatus {
+    Pending,
+    Failed,
+    Unavailable,
+    Complete { running_game_count: usize },
+}
+
+fn derive_process_scan_status(
+    monitor_available: bool,
+    has_error: bool,
+    expected_revision: Option<u64>,
+    scan_revision: Option<u64>,
+    current_revision: Option<u64>,
+    running_game_count: Option<usize>,
+) -> ProcessScanStatus {
+    if has_error {
+        return ProcessScanStatus::Failed;
+    }
+    if !monitor_available {
+        return ProcessScanStatus::Unavailable;
+    }
+
+    match (
+        expected_revision,
+        scan_revision,
+        current_revision,
+        running_game_count,
+    ) {
+        (Some(expected), Some(scan), Some(current), Some(count))
+            if expected == scan && scan == current =>
+        {
+            ProcessScanStatus::Complete {
+                running_game_count: count,
+            }
+        }
+        _ => ProcessScanStatus::Pending,
+    }
+}
+
 #[cfg(windows)]
 const POWER_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const POWER_APPLICATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(windows)]
@@ -111,6 +200,8 @@ pub struct PowerModeSwitcherApp {
     #[cfg(windows)]
     latest_power_error: Option<String>,
     #[cfg(windows)]
+    actual_power_settings: ActualPowerSettingsReadings,
+    #[cfg(windows)]
     pending_power_decision: Option<PendingPowerDecision>,
     #[cfg(windows)]
     power_retry_deadlines: PowerRetryDeadlines,
@@ -121,6 +212,160 @@ pub struct PowerModeSwitcherApp {
 }
 
 impl PowerModeSwitcherApp {
+    #[cfg(windows)]
+    fn process_scan_status(&self) -> ProcessScanStatus {
+        let current_revision = self
+            .process_monitor
+            .as_ref()
+            .map(GameProcessMonitor::selection_revision);
+        let running_game_count = self.latest_running_game_ids.as_ref().map(Vec::len);
+
+        derive_process_scan_status(
+            self.process_monitor.is_some(),
+            self.latest_process_error.is_some(),
+            self.expected_process_selection_revision,
+            self.latest_process_scan_revision,
+            current_revision,
+            running_game_count,
+        )
+    }
+
+    #[cfg(windows)]
+    fn show_status_dashboard(&self, ui: &mut eframe::egui::Ui, selected_count: usize) {
+        use eframe::egui::{Frame, RichText};
+
+        let process_status = self.process_scan_status();
+        let current_revision = self
+            .process_monitor
+            .as_ref()
+            .map(GameProcessMonitor::selection_revision);
+        let current_decision = current_revision
+            .and_then(|revision| self.current_pending_decision(Some(revision)))
+            .map(|pending| pending.decision);
+        let power_source = match self.ac_line_status {
+            Some(1) => "AC connected",
+            Some(0) => "Battery",
+            _ => "Unknown",
+        };
+        let game_detection = match process_status {
+            ProcessScanStatus::Pending => "Scan pending".to_owned(),
+            ProcessScanStatus::Failed => "Scan failed".to_owned(),
+            ProcessScanStatus::Unavailable => "Monitor unavailable".to_owned(),
+            ProcessScanStatus::Complete {
+                running_game_count: _,
+            } if selected_count == 0 => "No selected games; scan complete".to_owned(),
+            ProcessScanStatus::Complete { running_game_count } => {
+                format!("{running_game_count} of {selected_count} running")
+            }
+        };
+        let retry_pending = current_revision
+            .and_then(|revision| self.retry_wake_after(Instant::now(), Some(revision)))
+            .is_some();
+        let monitor_health = match (
+            self.process_monitor.is_some(),
+            self.latest_process_error.is_some(),
+        ) {
+            (_, true) => "Issue",
+            (true, false) => "OK",
+            (false, false) => "Unavailable",
+        };
+        let baseline_health = if application_errors_present(&self.baseline_capture_errors) {
+            "Issue"
+        } else {
+            "OK"
+        };
+        let settings_health = self
+            .latest_power_application_report
+            .as_ref()
+            .is_some_and(|report| application_errors_present(&report.errors));
+        let settings_health = if settings_health { "Issue" } else { "OK" };
+        let summary_color = ui.visuals().text_color();
+        let issue_color = ui.visuals().error_fg_color;
+        let power_status_health = match (
+            self.ac_line_status.is_some(),
+            self.latest_power_error.is_some(),
+        ) {
+            (_, true) => "Issue",
+            (true, false) => "OK",
+            (false, false) => "Pending",
+        };
+        let desired_summary = desired_power_settings_summary(
+            current_decision,
+            self.ac_line_status.is_some(),
+            self.latest_power_error.is_some(),
+            process_status,
+        );
+
+        Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("POWER STATUS").small().weak().strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Power source").strong());
+                ui.label(power_source);
+                ui.separator();
+                ui.label(RichText::new("Desired power settings").strong());
+                ui.label(desired_summary);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Game detection").strong());
+                ui.label(format!("{selected_count} selected - {game_detection}"));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Automation").strong());
+                for (name, status) in [
+                    ("Power status", power_status_health),
+                    ("Monitor", monitor_health),
+                    ("Baseline", baseline_health),
+                    ("Application", settings_health),
+                ] {
+                    let color = if status == "Issue" {
+                        issue_color
+                    } else {
+                        summary_color
+                    };
+                    ui.colored_label(color, format!("{name}: {status}"));
+                }
+                if retry_pending {
+                    ui.colored_label(issue_color, "Retry pending");
+                }
+            });
+            ui.label(
+                RichText::new("Desired settings are not a live reading of Windows settings.")
+                    .small()
+                    .weak(),
+            );
+        });
+
+        Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("Actual Windows settings").strong());
+            for (name, value) in [
+                (
+                    "Active power plan",
+                    self.actual_power_settings
+                        .active_power_plan
+                        .display(describe_power_plan_guid),
+                ),
+                (
+                    "Configured AC power mode",
+                    self.actual_power_settings
+                        .ac_power_mode
+                        .display(describe_power_mode_guid),
+                ),
+                (
+                    "Configured DC power mode",
+                    self.actual_power_settings
+                        .dc_power_mode
+                        .display(describe_power_mode_guid),
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(name).strong());
+                    ui.label(value);
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     fn new(
         game_picker_application: GamePickerApplication,
         creation_context: &eframe::CreationContext<'_>,
@@ -186,6 +431,7 @@ impl PowerModeSwitcherApp {
             last_power_status_refresh: None,
             last_evaluated_power_inputs: None,
             latest_power_error: None,
+            actual_power_settings: ActualPowerSettingsReadings::default(),
             pending_power_decision: None,
             power_retry_deadlines: PowerRetryDeadlines::default(),
             shutting_down: false,
@@ -622,6 +868,31 @@ impl PowerModeSwitcherApp {
     }
 
     #[cfg(windows)]
+    fn refresh_actual_power_settings_if_due(&mut self, now: Instant) -> bool {
+        if self.shutting_down
+            || !should_refresh_actual_power_settings(self.actual_power_settings.last_refresh, now)
+        {
+            return false;
+        }
+
+        self.actual_power_settings.last_refresh = Some(now);
+        let active_power_plan = self.power_application.read_current_active_power_plan();
+        let ac_power_mode = self.power_application.read_current_ac_power_mode();
+        let dc_power_mode = self.power_application.read_current_dc_power_mode();
+
+        self.actual_power_settings
+            .active_power_plan
+            .record(active_power_plan);
+        self.actual_power_settings
+            .ac_power_mode
+            .record(ac_power_mode);
+        self.actual_power_settings
+            .dc_power_mode
+            .record(dc_power_mode);
+        true
+    }
+
+    #[cfg(windows)]
     fn record_power_error(&mut self, message: String) {
         if self.latest_power_error.as_deref() != Some(message.as_str()) {
             eprintln!("{message}");
@@ -719,6 +990,9 @@ impl PowerModeSwitcherApp {
             });
         });
         ui.add_space(8.0);
+
+        #[cfg(windows)]
+        self.show_status_dashboard(ui, selected_count);
 
         if let Some((kind, message)) = &self.feedback {
             let color = if kind.is_error() {
@@ -1067,6 +1341,7 @@ impl eframe::App for PowerModeSwitcherApp {
         self.refresh_ac_line_status_if_due(now, || {
             get_system_power_status().map(|status| status.ACLineStatus)
         });
+        self.refresh_actual_power_settings_if_due(now);
         self.poll_process_monitor();
         let _ = self.evaluate_power_decision();
 
@@ -1079,6 +1354,11 @@ impl eframe::App for PowerModeSwitcherApp {
 
         let next_refresh =
             time_until_next_power_status_refresh(self.last_power_status_refresh, now);
+        let next_actual_refresh = time_until_next_actual_power_settings_refresh(
+            self.actual_power_settings.last_refresh,
+            now,
+        );
+        let next_refresh = next_refresh.min(next_actual_refresh);
         let next_retry = self.retry_wake_after(now, current_revision);
         ctx.request_repaint_after(next_retry.map_or(next_refresh, |retry| retry.min(next_refresh)));
     }
@@ -1198,9 +1478,27 @@ fn should_refresh_power_status(last_refresh: Option<Instant>, now: Instant) -> b
 }
 
 #[cfg(windows)]
+fn should_refresh_actual_power_settings(last_refresh: Option<Instant>, now: Instant) -> bool {
+    last_refresh.is_none_or(|last_refresh| {
+        now.saturating_duration_since(last_refresh) >= ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL
+    })
+}
+
+#[cfg(windows)]
 fn time_until_next_power_status_refresh(last_refresh: Option<Instant>, now: Instant) -> Duration {
     last_refresh.map_or(Duration::ZERO, |last_refresh| {
         POWER_STATUS_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(last_refresh))
+    })
+}
+
+#[cfg(windows)]
+fn time_until_next_actual_power_settings_refresh(
+    last_refresh: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    last_refresh.map_or(Duration::ZERO, |last_refresh| {
+        ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL
+            .saturating_sub(now.saturating_duration_since(last_refresh))
     })
 }
 
@@ -1266,6 +1564,55 @@ fn source_label(source: &crate::game_library::GameSource) -> &'static str {
     }
 }
 
+#[cfg(windows)]
+fn application_errors_present(errors: &PowerApplicationErrors) -> bool {
+    errors.active_power_plan.is_some()
+        || errors.ac_power_mode.is_some()
+        || errors.dc_power_mode.is_some()
+        || errors.mode_source.is_some()
+}
+
+#[cfg(windows)]
+fn desired_power_settings_summary(
+    decision: Option<PowerDecision>,
+    power_status_available: bool,
+    power_status_failed: bool,
+    process_status: ProcessScanStatus,
+) -> String {
+    let Some(decision) = decision else {
+        if !power_status_available {
+            return if power_status_failed {
+                "Unavailable: power status could not be read".to_owned()
+            } else {
+                "Waiting for power status".to_owned()
+            };
+        }
+        return match process_status {
+            ProcessScanStatus::Failed => "Unavailable: game scan failed".to_owned(),
+            ProcessScanStatus::Unavailable => "Unavailable: process monitor".to_owned(),
+            ProcessScanStatus::Pending => "Waiting for current game scan".to_owned(),
+            ProcessScanStatus::Complete { .. } => "No valid decision available".to_owned(),
+        };
+    };
+
+    let plan = match decision.plan {
+        crate::power_management::PowerPlan::Balanced => "Balanced plan",
+        crate::power_management::PowerPlan::UltimatePerformance => "Ultimate Performance plan",
+    };
+    match decision.mode {
+        Some(crate::power_management::PowerMode::BestPowerEfficiency) => {
+            format!("{plan} - Best power efficiency mode")
+        }
+        Some(crate::power_management::PowerMode::Balanced) => {
+            format!("{plan} - Balanced mode")
+        }
+        Some(crate::power_management::PowerMode::BestPerformance) => {
+            format!("{plan} - Best performance mode")
+        }
+        None => format!("{plan} - Configured mode unchanged"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
@@ -1294,14 +1641,14 @@ mod tests {
     #[cfg(windows)]
     use crate::power_management::{PowerDecision, PowerMode, PowerPlan};
 
-    use super::{
-        FeedbackKind, PowerModeSwitcherApp, PowerRestoreReport, candidate_matches_search,
-        stop_monitor_then_restore,
-    };
     #[cfg(windows)]
     use super::{
-        POWER_APPLICATION_RETRY_INTERVAL, POWER_STATUS_REFRESH_INTERVAL,
-        UNAVAILABLE_POWER_PLAN_RECHECK_INTERVAL,
+        ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL, POWER_APPLICATION_RETRY_INTERVAL,
+        POWER_STATUS_REFRESH_INTERVAL, UNAVAILABLE_POWER_PLAN_RECHECK_INTERVAL,
+    };
+    use super::{
+        FeedbackKind, PowerModeSwitcherApp, PowerRestoreReport, ProcessScanStatus,
+        candidate_matches_search, derive_process_scan_status, stop_monitor_then_restore,
     };
 
     static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
@@ -1466,6 +1813,111 @@ mod tests {
         assert!(app.latest_power_application_report.is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn actual_setting_queries_keep_each_success_and_error_independent() {
+        for failed_setting in 0..3 {
+            let (mut app, state) = app_with_mock_backend([0; 3], [false; 3]);
+            state.borrow_mut().read_failures_remaining[failed_setting] = 1;
+
+            assert!(app.refresh_actual_power_settings_if_due(Instant::now()));
+
+            let readings = &app.actual_power_settings;
+            let states = [
+                &readings.active_power_plan,
+                &readings.ac_power_mode,
+                &readings.dc_power_mode,
+            ];
+            for (index, reading) in states.iter().enumerate() {
+                if index == failed_setting {
+                    assert!(reading.latest_value.is_none());
+                    assert!(reading.latest_error.is_some());
+                    assert_eq!(
+                        reading.display(crate::power_management::describe_power_plan_guid),
+                        "Unavailable (refresh failed)"
+                    );
+                } else {
+                    assert!(reading.latest_value.is_some_and(|value| {
+                        crate::power_management::guids_equal(&value, &MOCK_POWER_VALUES[index])
+                    }));
+                    assert!(reading.latest_error.is_none());
+                }
+            }
+            assert_eq!(state.borrow().read_counts, [2, 2, 2]);
+            assert_eq!(state.borrow().setter_counts, [0, 0, 0]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_refresh_keeps_the_last_value_but_marks_it_stale() {
+        let (mut app, state) = app_with_mock_backend([0; 3], [false; 3]);
+        let first_refresh = Instant::now();
+        assert!(app.refresh_actual_power_settings_if_due(first_refresh));
+        let previous_value = app.actual_power_settings.active_power_plan.latest_value;
+        assert!(
+            app.actual_power_settings
+                .active_power_plan
+                .latest_error
+                .is_none()
+        );
+
+        state.borrow_mut().read_failures_remaining[0] = 1;
+        assert!(app.refresh_actual_power_settings_if_due(
+            first_refresh + ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL
+        ));
+
+        let active_plan = &app.actual_power_settings.active_power_plan;
+        assert!(matches!(
+            (active_plan.latest_value, previous_value),
+            (Some(current), Some(previous))
+                if crate::power_management::guids_equal(&current, &previous)
+        ));
+        assert!(active_plan.latest_error.is_some());
+        assert!(
+            active_plan
+                .display(crate::power_management::describe_power_plan_guid)
+                .contains("(stale; refresh failed)")
+        );
+        assert!(
+            app.actual_power_settings
+                .ac_power_mode
+                .latest_error
+                .is_none()
+        );
+        assert_eq!(state.borrow().setter_counts, [0, 0, 0]);
+
+        assert!(app.refresh_actual_power_settings_if_due(
+            first_refresh + ACTUAL_POWER_SETTINGS_REFRESH_INTERVAL * 2
+        ));
+        assert!(
+            app.actual_power_settings
+                .active_power_plan
+                .latest_error
+                .is_none()
+        );
+        assert!(
+            !app.actual_power_settings
+                .active_power_plan
+                .display(crate::power_management::describe_power_plan_guid)
+                .contains("stale")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn actual_settings_are_not_queried_on_every_ui_logic_iteration() {
+        let (mut app, state) = app_with_mock_backend([0; 3], [false; 3]);
+        let first_refresh = Instant::now();
+
+        assert!(app.refresh_actual_power_settings_if_due(first_refresh));
+        let counts_after_refresh = state.borrow().read_counts;
+        assert!(!app.refresh_actual_power_settings_if_due(first_refresh + Duration::from_secs(1)));
+        assert_eq!(state.borrow().read_counts, counts_after_refresh);
+        assert_eq!(counts_after_refresh, [2, 2, 2]);
+        assert_eq!(state.borrow().setter_counts, [0, 0, 0]);
+    }
+
     fn candidate() -> GameEntry {
         GameEntry {
             id: GameId::XboxPackageFamilyName("ContosoGame_1234567890123".to_owned()),
@@ -1474,6 +1926,75 @@ mod tests {
             executable_path: None,
             source: GameSource::Xbox,
         }
+    }
+
+    #[test]
+    fn process_scan_status_requires_a_successful_scan_for_the_current_revision() {
+        assert_eq!(
+            derive_process_scan_status(true, false, Some(4), None, Some(4), None),
+            ProcessScanStatus::Pending
+        );
+        assert_eq!(
+            derive_process_scan_status(true, true, Some(4), None, Some(4), None),
+            ProcessScanStatus::Failed
+        );
+        assert_eq!(
+            derive_process_scan_status(true, false, Some(4), Some(3), Some(4), Some(2)),
+            ProcessScanStatus::Pending
+        );
+        assert_eq!(
+            derive_process_scan_status(true, false, Some(4), Some(4), Some(4), Some(0)),
+            ProcessScanStatus::Complete {
+                running_game_count: 0
+            }
+        );
+        assert_eq!(
+            derive_process_scan_status(false, false, None, None, None, None),
+            ProcessScanStatus::Unavailable
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desired_power_settings_summary_never_labels_the_decision_as_current_settings() {
+        use crate::power_management::{PowerDecision, PowerMode, PowerPlan};
+
+        assert_eq!(
+            super::desired_power_settings_summary(None, false, false, ProcessScanStatus::Pending),
+            "Waiting for power status"
+        );
+        assert_eq!(
+            super::desired_power_settings_summary(None, true, false, ProcessScanStatus::Failed),
+            "Unavailable: game scan failed"
+        );
+        assert_eq!(
+            super::desired_power_settings_summary(
+                Some(PowerDecision {
+                    plan: PowerPlan::UltimatePerformance,
+                    mode: None,
+                }),
+                true,
+                false,
+                ProcessScanStatus::Complete {
+                    running_game_count: 1
+                }
+            ),
+            "Ultimate Performance plan - Configured mode unchanged"
+        );
+        assert_eq!(
+            super::desired_power_settings_summary(
+                Some(PowerDecision {
+                    plan: PowerPlan::Balanced,
+                    mode: Some(PowerMode::BestPowerEfficiency),
+                }),
+                true,
+                false,
+                ProcessScanStatus::Complete {
+                    running_game_count: 0
+                }
+            ),
+            "Balanced plan - Best power efficiency mode"
+        );
     }
 
     #[cfg(windows)]

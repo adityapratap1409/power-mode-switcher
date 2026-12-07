@@ -225,15 +225,52 @@ pub(crate) fn guids_equal(left: &GUID, right: &GUID) -> bool {
 }
 
 pub(crate) fn describe_power_mode(guid: &GUID) -> &'static str {
-    if guids_equal(guid, &GUID_BEST_POWER_EFFICIENCY) {
-        "Best power efficiency"
-    } else if guids_equal(guid, &GUID_BALANCED) {
-        "Balanced"
-    } else if guids_equal(guid, &GUID_BEST_PERFORMANCE) {
-        "Best performance"
+    known_power_mode_description(guid).unwrap_or("Unknown power mode")
+}
+
+pub(crate) fn describe_power_mode_guid(guid: &GUID) -> String {
+    known_power_mode_description(guid)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Unknown ({})", format_guid(guid)))
+}
+
+pub(crate) fn describe_power_plan_guid(guid: &GUID) -> String {
+    if guids_equal(guid, &GUID_BALANCED_POWER_PLAN) {
+        "Balanced".to_owned()
+    } else if guids_equal(guid, &GUID_ULTIMATE_PERFORMANCE_POWER_PLAN) {
+        "Ultimate Performance".to_owned()
     } else {
-        "Unknown power mode"
+        format!("Unknown ({})", format_guid(guid))
     }
+}
+
+fn known_power_mode_description(guid: &GUID) -> Option<&'static str> {
+    if guids_equal(guid, &GUID_BEST_POWER_EFFICIENCY) {
+        Some("Best power efficiency")
+    } else if guids_equal(guid, &GUID_BALANCED) {
+        Some("Balanced")
+    } else if guids_equal(guid, &GUID_BEST_PERFORMANCE) {
+        Some("Best performance")
+    } else {
+        None
+    }
+}
+
+fn format_guid(guid: &GUID) -> String {
+    format!(
+        "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    )
 }
 
 pub(crate) fn describe_ac_line_status(status: u8) -> &'static str {
@@ -300,7 +337,8 @@ mod tests {
         GUID_BALANCED, GUID_BALANCED_POWER_PLAN, GUID_BEST_PERFORMANCE, GUID_BEST_POWER_EFFICIENCY,
         GUID_ULTIMATE_PERFORMANCE_POWER_PLAN, PowerDecision, PowerMode, PowerPlan,
         decide_power_actions, describe_ac_line_status, describe_battery_status,
-        describe_power_mode, guids_equal, power_mode_guid, power_plan_guid,
+        describe_power_mode, describe_power_mode_guid, describe_power_plan_guid, guids_equal,
+        power_mode_guid, power_plan_guid,
     };
     use windows_sys::core::GUID;
 
@@ -347,6 +385,39 @@ mod tests {
         assert_eq!(
             describe_power_mode(&GUID::from_u128(0x12345678_1234_5678_1234_567812345678)),
             "Unknown power mode"
+        );
+    }
+
+    #[test]
+    fn describes_known_power_plan_guids_and_preserves_unknown_guid() {
+        assert_eq!(
+            describe_power_plan_guid(&GUID_BALANCED_POWER_PLAN),
+            "Balanced"
+        );
+        assert_eq!(
+            describe_power_plan_guid(&GUID_ULTIMATE_PERFORMANCE_POWER_PLAN),
+            "Ultimate Performance"
+        );
+        assert_eq!(
+            describe_power_plan_guid(&GUID::from_u128(0x12345678_1234_5678_1234_567812345678)),
+            "Unknown ({12345678-1234-5678-1234-567812345678})"
+        );
+    }
+
+    #[test]
+    fn formats_known_power_modes_and_preserves_unknown_guid() {
+        assert_eq!(
+            describe_power_mode_guid(&GUID_BEST_POWER_EFFICIENCY),
+            "Best power efficiency"
+        );
+        assert_eq!(describe_power_mode_guid(&GUID_BALANCED), "Balanced");
+        assert_eq!(
+            describe_power_mode_guid(&GUID_BEST_PERFORMANCE),
+            "Best performance"
+        );
+        assert_eq!(
+            describe_power_mode_guid(&GUID::from_u128(0x12345678_1234_5678_1234_567812345678)),
+            "Unknown ({12345678-1234-5678-1234-567812345678})"
         );
     }
 

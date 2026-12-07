@@ -109,6 +109,18 @@ impl<B: PowerSettingsBackend> PowerApplication<B> {
         }
     }
 
+    pub(crate) fn read_current_active_power_plan(&mut self) -> io::Result<GUID> {
+        self.backend.read_active_power_plan()
+    }
+
+    pub(crate) fn read_current_ac_power_mode(&mut self) -> io::Result<GUID> {
+        self.backend.read_ac_power_mode()
+    }
+
+    pub(crate) fn read_current_dc_power_mode(&mut self) -> io::Result<GUID> {
+        self.backend.read_dc_power_mode()
+    }
+
     pub(crate) fn capture_baseline(&mut self) -> PowerApplicationErrors {
         let mut errors = PowerApplicationErrors::default();
         for setting in ALL_SETTINGS {
