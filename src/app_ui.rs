@@ -18,7 +18,8 @@ use crate::power_application::{
 use crate::power_coordinator::PowerCoordinator;
 #[cfg(windows)]
 use crate::power_management::{
-    PowerDecision, describe_power_mode_guid, describe_power_plan_guid, get_system_power_status,
+    PowerDecision, decide_power_actions, describe_power_mode_guid, describe_power_plan_guid,
+    get_system_power_status, power_mode_guid, power_plan_guid,
 };
 #[cfg(all(windows, not(test)))]
 use crate::windows_power_backend::WindowsPowerSettingsBackend;
@@ -68,12 +69,86 @@ impl SettingReadState {
 }
 
 #[cfg(windows)]
+fn compare_actual_setting(
+    actual: &SettingReadState,
+    target: ComparisonTarget,
+) -> PowerSettingComparison {
+    match target {
+        ComparisonTarget::IntentionallyUnchanged => PowerSettingComparison::IntentionallyUnchanged,
+        ComparisonTarget::NotTargeted => PowerSettingComparison::NotTargeted,
+        ComparisonTarget::NoCurrentDecision => PowerSettingComparison::NoCurrentDecision,
+        ComparisonTarget::Desired(desired) => {
+            let Some(actual_value) = actual.latest_value else {
+                return if actual.latest_error.is_some() {
+                    PowerSettingComparison::Unavailable
+                } else {
+                    PowerSettingComparison::WaitingForReading
+                };
+            };
+            let matches = crate::power_management::guids_equal(&actual_value, &desired);
+            match (actual.latest_error.is_some(), matches) {
+                (true, true) => PowerSettingComparison::StaleMatch,
+                (true, false) => PowerSettingComparison::StaleDiffers,
+                (false, true) => PowerSettingComparison::Matches,
+                (false, false) => PowerSettingComparison::Differs,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn configured_mode_target(
+    decision: Option<PowerDecision>,
+    ac_line_status: Option<u8>,
+    configured_for_ac: bool,
+) -> ComparisonTarget {
+    let Some(decision) = decision else {
+        return ComparisonTarget::NoCurrentDecision;
+    };
+    let Some(mode) = decision.mode else {
+        return ComparisonTarget::IntentionallyUnchanged;
+    };
+    match (ac_line_status, configured_for_ac) {
+        (Some(1), true) | (Some(0), false) => ComparisonTarget::Desired(power_mode_guid(mode)),
+        (Some(0 | 1), _) => ComparisonTarget::NotTargeted,
+        _ => ComparisonTarget::NoCurrentDecision,
+    }
+}
+
+#[cfg(windows)]
+fn comparison_color(
+    ui: &eframe::egui::Ui,
+    comparison: PowerSettingComparison,
+) -> eframe::egui::Color32 {
+    match comparison {
+        PowerSettingComparison::Matches => eframe::egui::Color32::from_rgb(125, 190, 145),
+        PowerSettingComparison::Differs => ui.visuals().error_fg_color,
+        PowerSettingComparison::StaleMatch
+        | PowerSettingComparison::StaleDiffers
+        | PowerSettingComparison::Unavailable
+        | PowerSettingComparison::WaitingForReading => ui.visuals().warn_fg_color,
+        PowerSettingComparison::IntentionallyUnchanged
+        | PowerSettingComparison::NotTargeted
+        | PowerSettingComparison::NoCurrentDecision => ui.visuals().text_color(),
+    }
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct ActualPowerSettingsReadings {
     active_power_plan: SettingReadState,
     ac_power_mode: SettingReadState,
     dc_power_mode: SettingReadState,
     last_refresh: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl ActualPowerSettingsReadings {
+    fn has_refresh_errors(&self) -> bool {
+        self.active_power_plan.latest_error.is_some()
+            || self.ac_power_mode.latest_error.is_some()
+            || self.dc_power_mode.latest_error.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +214,60 @@ struct PowerRetryDeadlines {
     active_power_plan: Option<Instant>,
     ac_power_mode: Option<Instant>,
     dc_power_mode: Option<Instant>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct DashboardDiagnostic {
+    source: &'static str,
+    message: String,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct PendingPowerRetry {
+    setting: &'static str,
+    remaining: Duration,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum ComparisonTarget {
+    Desired(GUID),
+    IntentionallyUnchanged,
+    NotTargeted,
+    NoCurrentDecision,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerSettingComparison {
+    Matches,
+    Differs,
+    StaleMatch,
+    StaleDiffers,
+    IntentionallyUnchanged,
+    NotTargeted,
+    Unavailable,
+    WaitingForReading,
+    NoCurrentDecision,
+}
+
+#[cfg(windows)]
+impl PowerSettingComparison {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Matches => "Matches desired",
+            Self::Differs => "Differs from desired",
+            Self::StaleMatch => "Stale; last known value matched",
+            Self::StaleDiffers => "Stale; last known value differed",
+            Self::IntentionallyUnchanged => "Intentionally unchanged",
+            Self::NotTargeted => "Not targeted (inactive source)",
+            Self::Unavailable => "Unavailable",
+            Self::WaitingForReading => "Waiting for Windows reading",
+            Self::NoCurrentDecision => "No current desired target",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,17 +360,33 @@ impl PowerModeSwitcherApp {
     }
 
     #[cfg(windows)]
+    fn dashboard_diagnostics(&self) -> Vec<DashboardDiagnostic> {
+        collect_dashboard_diagnostics(
+            self.latest_power_error.as_deref(),
+            self.latest_process_error.as_deref(),
+            &self.baseline_capture_errors,
+            self.latest_power_application_report.as_ref(),
+            &self.actual_power_settings,
+        )
+    }
+
+    #[cfg(windows)]
     fn show_status_dashboard(&self, ui: &mut eframe::egui::Ui, selected_count: usize) {
-        use eframe::egui::{Frame, RichText};
+        use eframe::egui::{CollapsingHeader, Frame, RichText};
 
         let process_status = self.process_scan_status();
         let current_revision = self
             .process_monitor
             .as_ref()
             .map(GameProcessMonitor::selection_revision);
-        let current_decision = current_revision
-            .and_then(|revision| self.current_pending_decision(Some(revision)))
-            .map(|pending| pending.decision);
+        let pending_decision =
+            current_revision.and_then(|revision| self.current_pending_decision(Some(revision)));
+        let current_decision =
+            current_revision.and_then(|revision| self.current_valid_power_decision(Some(revision)));
+        let now = Instant::now();
+        let pending_retries =
+            pending_power_retries(&self.power_retry_deadlines, pending_decision, now);
+        let diagnostics = self.dashboard_diagnostics();
         let power_source = match self.ac_line_status {
             Some(1) => "AC connected",
             Some(0) => "Battery",
@@ -258,9 +403,6 @@ impl PowerModeSwitcherApp {
                 format!("{running_game_count} of {selected_count} running")
             }
         };
-        let retry_pending = current_revision
-            .and_then(|revision| self.retry_wake_after(Instant::now(), Some(revision)))
-            .is_some();
         let monitor_health = match (
             self.process_monitor.is_some(),
             self.latest_process_error.is_some(),
@@ -279,6 +421,11 @@ impl PowerModeSwitcherApp {
             .as_ref()
             .is_some_and(|report| application_errors_present(&report.errors));
         let settings_health = if settings_health { "Issue" } else { "OK" };
+        let actual_readings_health = if self.actual_power_settings.has_refresh_errors() {
+            "Issue"
+        } else {
+            "OK"
+        };
         let summary_color = ui.visuals().text_color();
         let issue_color = ui.visuals().error_fg_color;
         let power_status_health = match (
@@ -295,6 +442,30 @@ impl PowerModeSwitcherApp {
             self.latest_power_error.is_some(),
             process_status,
         );
+        let active_power_plan_comparison = compare_actual_setting(
+            &self.actual_power_settings.active_power_plan,
+            current_decision
+                .map(|decision| ComparisonTarget::Desired(power_plan_guid(decision.plan)))
+                .unwrap_or(ComparisonTarget::NoCurrentDecision),
+        );
+        let ac_power_mode_comparison = compare_actual_setting(
+            &self.actual_power_settings.ac_power_mode,
+            configured_mode_target(current_decision, self.ac_line_status, true),
+        );
+        let dc_power_mode_comparison = compare_actual_setting(
+            &self.actual_power_settings.dc_power_mode,
+            configured_mode_target(current_decision, self.ac_line_status, false),
+        );
+        let retry_summary = pending_retries
+            .iter()
+            .map(|retry| retry.remaining)
+            .min()
+            .map(|remaining| {
+                format!(
+                    "Automatic retry pending; next attempt {}",
+                    retry_wait_description(remaining)
+                )
+            });
 
         Frame::group(ui.style()).show(ui, |ui| {
             ui.label(RichText::new("POWER STATUS").small().weak().strong());
@@ -316,6 +487,7 @@ impl PowerModeSwitcherApp {
                     ("Monitor", monitor_health),
                     ("Baseline", baseline_health),
                     ("Application", settings_health),
+                    ("Actual readings", actual_readings_health),
                 ] {
                     let color = if status == "Issue" {
                         issue_color
@@ -324,8 +496,8 @@ impl PowerModeSwitcherApp {
                     };
                     ui.colored_label(color, format!("{name}: {status}"));
                 }
-                if retry_pending {
-                    ui.colored_label(issue_color, "Retry pending");
+                if let Some(summary) = &retry_summary {
+                    ui.colored_label(issue_color, summary);
                 }
             });
             ui.label(
@@ -337,32 +509,76 @@ impl PowerModeSwitcherApp {
 
         Frame::group(ui.style()).show(ui, |ui| {
             ui.label(RichText::new("Actual Windows settings").strong());
-            for (name, value) in [
+            ui.label(
+                RichText::new(
+                    "Latest Windows readings compared with the desired automation settings above.",
+                )
+                .small()
+                .weak(),
+            );
+            for (name, value, comparison) in [
                 (
                     "Active power plan",
                     self.actual_power_settings
                         .active_power_plan
                         .display(describe_power_plan_guid),
+                    active_power_plan_comparison,
                 ),
                 (
                     "Configured AC power mode",
                     self.actual_power_settings
                         .ac_power_mode
                         .display(describe_power_mode_guid),
+                    ac_power_mode_comparison,
                 ),
                 (
                     "Configured DC power mode",
                     self.actual_power_settings
                         .dc_power_mode
                         .display(describe_power_mode_guid),
+                    dc_power_mode_comparison,
                 ),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).strong());
                     ui.label(value);
+                    let color = comparison_color(ui, comparison);
+                    ui.colored_label(color, comparison.label());
                 });
             }
         });
+
+        CollapsingHeader::new(format!("Diagnostics ({})", diagnostics.len()))
+            .id_salt("power-status-diagnostics")
+            .show(ui, |ui| {
+                if diagnostics.is_empty() {
+                    ui.label(RichText::new("No current errors.").weak());
+                } else {
+                    for diagnostic in &diagnostics {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                issue_color,
+                                RichText::new(format!("{}:", diagnostic.source)).strong(),
+                            );
+                            ui.label(&diagnostic.message);
+                        });
+                    }
+                }
+
+                if !pending_retries.is_empty() {
+                    ui.separator();
+                    ui.label("Power-setting retries are automatic; no user action is required.");
+                    for retry in &pending_retries {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(retry.setting).strong());
+                            ui.label(format!(
+                                "Next attempt {}",
+                                retry_wait_description(retry.remaining)
+                            ));
+                        });
+                    }
+                }
+            });
         ui.add_space(6.0);
     }
 
@@ -680,6 +896,34 @@ impl PowerModeSwitcherApp {
         self.merge_retry_report(attempt_report, &selected_settings);
         self.schedule_selected_retries(&selected_settings, now);
         true
+    }
+
+    #[cfg(windows)]
+    fn current_valid_power_decision(
+        &self,
+        current_selection_revision: Option<u64>,
+    ) -> Option<PowerDecision> {
+        if self.shutting_down
+            || self.latest_power_error.is_some()
+            || self.latest_process_error.is_some()
+        {
+            return None;
+        }
+        let ac_line_status = self.ac_line_status?;
+        if !matches!(ac_line_status, 0 | 1) {
+            return None;
+        }
+
+        let current_revision = current_selection_revision?;
+        if self.expected_process_selection_revision != Some(current_revision)
+            || self.latest_process_scan_revision != Some(current_revision)
+        {
+            return None;
+        }
+        let running_game_ids = self.latest_running_game_ids.as_ref()?;
+        let latest_decision = self.power_coordinator.latest_decision()?;
+        let decision = decide_power_actions(ac_line_status, !running_game_ids.is_empty()).ok()?;
+        (latest_decision == decision).then_some(latest_decision)
     }
 
     #[cfg(windows)]
@@ -1573,6 +1817,144 @@ fn application_errors_present(errors: &PowerApplicationErrors) -> bool {
 }
 
 #[cfg(windows)]
+fn collect_dashboard_diagnostics(
+    power_status_error: Option<&str>,
+    process_error: Option<&str>,
+    baseline_errors: &PowerApplicationErrors,
+    application_report: Option<&PowerApplicationReport>,
+    actual_settings: &ActualPowerSettingsReadings,
+) -> Vec<DashboardDiagnostic> {
+    let mut diagnostics = Vec::new();
+    push_dashboard_diagnostic(
+        &mut diagnostics,
+        "Power status",
+        power_status_error.map(str::to_owned),
+    );
+    push_dashboard_diagnostic(
+        &mut diagnostics,
+        "Game process monitor",
+        process_error.map(str::to_owned),
+    );
+    push_power_application_errors(&mut diagnostics, baseline_errors, true);
+    if let Some(report) = application_report {
+        push_power_application_errors(&mut diagnostics, &report.errors, false);
+    }
+    if let Some(error) = &actual_settings.active_power_plan.latest_error {
+        push_dashboard_diagnostic(
+            &mut diagnostics,
+            "Actual active power plan read",
+            Some(error.clone()),
+        );
+    }
+    if let Some(error) = &actual_settings.ac_power_mode.latest_error {
+        push_dashboard_diagnostic(
+            &mut diagnostics,
+            "Actual AC power mode read",
+            Some(error.clone()),
+        );
+    }
+    if let Some(error) = &actual_settings.dc_power_mode.latest_error {
+        push_dashboard_diagnostic(
+            &mut diagnostics,
+            "Actual DC power mode read",
+            Some(error.clone()),
+        );
+    }
+    diagnostics
+}
+
+#[cfg(windows)]
+fn push_power_application_errors(
+    diagnostics: &mut Vec<DashboardDiagnostic>,
+    errors: &PowerApplicationErrors,
+    is_baseline: bool,
+) {
+    let (plan_source, ac_mode_source, dc_mode_source) = if is_baseline {
+        (
+            "Baseline capture: active power plan",
+            "Baseline capture: AC power mode",
+            "Baseline capture: DC power mode",
+        )
+    } else {
+        (
+            "Power-setting application: active power plan",
+            "Power-setting application: AC power mode",
+            "Power-setting application: DC power mode",
+        )
+    };
+    push_io_diagnostic(diagnostics, plan_source, errors.active_power_plan.as_ref());
+    push_io_diagnostic(diagnostics, ac_mode_source, errors.ac_power_mode.as_ref());
+    push_io_diagnostic(diagnostics, dc_mode_source, errors.dc_power_mode.as_ref());
+    push_io_diagnostic(
+        diagnostics,
+        "Power source selection",
+        errors.mode_source.as_ref(),
+    );
+}
+
+#[cfg(windows)]
+fn push_io_diagnostic(
+    diagnostics: &mut Vec<DashboardDiagnostic>,
+    source: &'static str,
+    error: Option<&io::Error>,
+) {
+    push_dashboard_diagnostic(diagnostics, source, error.map(ToString::to_string));
+}
+
+#[cfg(windows)]
+fn push_dashboard_diagnostic(
+    diagnostics: &mut Vec<DashboardDiagnostic>,
+    source: &'static str,
+    message: Option<String>,
+) {
+    if let Some(message) = message {
+        diagnostics.push(DashboardDiagnostic { source, message });
+    }
+}
+
+#[cfg(windows)]
+fn pending_power_retries(
+    deadlines: &PowerRetryDeadlines,
+    pending: Option<PendingPowerDecision>,
+    now: Instant,
+) -> Vec<PendingPowerRetry> {
+    let Some(pending) = pending else {
+        return Vec::new();
+    };
+    let mut retries = Vec::new();
+    if let Some(deadline) = deadlines.active_power_plan {
+        retries.push(PendingPowerRetry {
+            setting: "Active power plan",
+            remaining: deadline.saturating_duration_since(now),
+        });
+    }
+    let mode_deadline = match (pending.inputs.0, pending.decision.mode) {
+        (1, Some(_)) => deadlines
+            .ac_power_mode
+            .map(|deadline| ("AC power mode", deadline.saturating_duration_since(now))),
+        (0, Some(_)) => deadlines
+            .dc_power_mode
+            .map(|deadline| ("DC power mode", deadline.saturating_duration_since(now))),
+        _ => None,
+    };
+    if let Some((setting, remaining)) = mode_deadline {
+        retries.push(PendingPowerRetry { setting, remaining });
+    }
+    retries
+}
+
+#[cfg(windows)]
+fn retry_wait_description(remaining: Duration) -> String {
+    if remaining.is_zero() {
+        return "due now".to_owned();
+    }
+    let seconds = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+    format!("in about {seconds} seconds")
+}
+
+#[cfg(windows)]
 fn desired_power_settings_summary(
     decision: Option<PowerDecision>,
     power_status_available: bool,
@@ -1637,7 +2019,7 @@ mod tests {
     #[cfg(windows)]
     use crate::game_process_monitor::ProcessScanResult;
     #[cfg(windows)]
-    use crate::power_application::PowerSettingsBackend;
+    use crate::power_application::{PowerApplicationReport, PowerSettingsBackend};
     #[cfg(windows)]
     use crate::power_management::{PowerDecision, PowerMode, PowerPlan};
 
@@ -1647,8 +2029,11 @@ mod tests {
         POWER_STATUS_REFRESH_INTERVAL, UNAVAILABLE_POWER_PLAN_RECHECK_INTERVAL,
     };
     use super::{
-        FeedbackKind, PowerModeSwitcherApp, PowerRestoreReport, ProcessScanStatus,
-        candidate_matches_search, derive_process_scan_status, stop_monitor_then_restore,
+        ComparisonTarget, DashboardDiagnostic, FeedbackKind, PendingPowerDecision,
+        PowerModeSwitcherApp, PowerRestoreReport, PowerRetryDeadlines, PowerSettingComparison,
+        ProcessScanStatus, SettingReadState, candidate_matches_search, compare_actual_setting,
+        configured_mode_target, derive_process_scan_status, pending_power_retries,
+        retry_wait_description, stop_monitor_then_restore,
     };
 
     static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
@@ -1769,6 +2154,32 @@ mod tests {
         (app, state)
     }
 
+    #[cfg(windows)]
+    fn app_with_successfully_applied_decision() -> (PowerModeSwitcherApp, PowerDecision) {
+        let (mut app, _) = app_with_mock_backend([0; 3], [false; 3]);
+        let now = Instant::now();
+        let running_game_ids = Vec::new();
+        let decision = app
+            .power_coordinator
+            .update(1, Some(running_game_ids.clone()))
+            .unwrap()
+            .unwrap();
+        app.ac_line_status = Some(1);
+        app.last_power_status_refresh = Some(now);
+        app.latest_running_game_ids = Some(running_game_ids);
+        app.expected_process_selection_revision = Some(4);
+        app.latest_process_scan_revision = Some(4);
+        app.apply_new_power_decision(decision, (1, false), 4, now);
+        app.pending_power_decision = None;
+
+        assert!(
+            app.latest_power_application_report
+                .as_ref()
+                .is_some_and(|report| !super::application_errors_present(&report.errors))
+        );
+        (app, decision)
+    }
+
     struct TestDirectory {
         path: PathBuf,
     }
@@ -1811,6 +2222,307 @@ mod tests {
         assert_eq!(state.borrow().read_counts, [1, 1, 1]);
         assert_eq!(state.borrow().setter_counts, [0, 0, 0]);
         assert!(app.latest_power_application_report.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_diagnostics_identify_independent_sources_and_setting_errors() {
+        let (mut app, _) = app_with_mock_backend([0; 3], [false; 3]);
+        app.latest_power_error = Some("GetSystemPowerStatus failed: access denied".to_owned());
+        app.latest_process_error = Some("process snapshot failed".to_owned());
+        app.baseline_capture_errors.active_power_plan =
+            Some(io::Error::other("baseline read failed"));
+
+        let mut report = PowerApplicationReport::default();
+        report.errors.active_power_plan = Some(io::Error::other("plan setter failed"));
+        report.errors.ac_power_mode = Some(io::Error::other("AC mode setter failed"));
+        report.errors.mode_source = Some(io::Error::other("invalid power source"));
+        app.latest_power_application_report = Some(report);
+        app.actual_power_settings.ac_power_mode.latest_error =
+            Some("configured mode query failed".to_owned());
+
+        assert_eq!(
+            app.dashboard_diagnostics(),
+            vec![
+                DashboardDiagnostic {
+                    source: "Power status",
+                    message: "GetSystemPowerStatus failed: access denied".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Game process monitor",
+                    message: "process snapshot failed".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Baseline capture: active power plan",
+                    message: "baseline read failed".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Power-setting application: active power plan",
+                    message: "plan setter failed".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Power-setting application: AC power mode",
+                    message: "AC mode setter failed".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Power source selection",
+                    message: "invalid power source".to_owned(),
+                },
+                DashboardDiagnostic {
+                    source: "Actual AC power mode read",
+                    message: "configured mode query failed".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovered_actual_read_error_is_removed_from_dashboard_diagnostics() {
+        let (mut app, _) = app_with_mock_backend([0; 3], [false; 3]);
+        app.actual_power_settings
+            .active_power_plan
+            .record(Err(io::Error::other("temporary read failure")));
+
+        let diagnostics = app.dashboard_diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].source, "Actual active power plan read");
+        assert_eq!(diagnostics[0].message, "temporary read failure");
+
+        app.actual_power_settings
+            .active_power_plan
+            .record(Ok(MOCK_POWER_VALUES[0]));
+        assert!(app.dashboard_diagnostics().is_empty());
+        assert_eq!(
+            app.actual_power_settings
+                .active_power_plan
+                .display(crate::power_management::describe_power_plan_guid),
+            crate::power_management::describe_power_plan_guid(&MOCK_POWER_VALUES[0])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_power_retries_report_each_setting_and_approximate_wait() {
+        let now = Instant::now();
+        let deadlines = PowerRetryDeadlines {
+            active_power_plan: Some(now + Duration::from_millis(4_100)),
+            ac_power_mode: Some(now + Duration::from_secs(12)),
+            dc_power_mode: Some(now + Duration::from_secs(30)),
+        };
+        let pending = PendingPowerDecision {
+            decision: PowerDecision {
+                plan: PowerPlan::Balanced,
+                mode: Some(PowerMode::Balanced),
+            },
+            inputs: (1, false),
+            selection_revision: 0,
+        };
+
+        assert_eq!(
+            pending_power_retries(&deadlines, Some(pending), now),
+            vec![
+                super::PendingPowerRetry {
+                    setting: "Active power plan",
+                    remaining: Duration::from_millis(4_100),
+                },
+                super::PendingPowerRetry {
+                    setting: "AC power mode",
+                    remaining: Duration::from_secs(12),
+                },
+            ]
+        );
+        assert_eq!(
+            retry_wait_description(Duration::from_millis(4_100)),
+            "in about 5 seconds"
+        );
+        assert_eq!(retry_wait_description(Duration::ZERO), "due now");
+        assert!(pending_power_retries(&deadlines, None, now).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desired_and_actual_power_plan_values_are_compared_by_guid() {
+        let desired = crate::power_management::power_plan_guid(PowerPlan::Balanced);
+        let mut actual = SettingReadState::default();
+        actual.record(Ok(desired));
+        assert_eq!(
+            compare_actual_setting(&actual, ComparisonTarget::Desired(desired)),
+            PowerSettingComparison::Matches
+        );
+        assert_eq!(
+            compare_actual_setting(&actual, ComparisonTarget::NoCurrentDecision),
+            PowerSettingComparison::NoCurrentDecision
+        );
+
+        let other_plan = crate::power_management::power_plan_guid(PowerPlan::UltimatePerformance);
+        actual.record(Ok(other_plan));
+        assert_eq!(
+            compare_actual_setting(&actual, ComparisonTarget::Desired(desired)),
+            PowerSettingComparison::Differs
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn configured_mode_comparison_targets_only_the_active_power_source() {
+        let decision = PowerDecision {
+            plan: PowerPlan::Balanced,
+            mode: Some(PowerMode::BestPowerEfficiency),
+        };
+        let desired_mode = crate::power_management::power_mode_guid(PowerMode::BestPowerEfficiency);
+        let other_mode = crate::power_management::power_mode_guid(PowerMode::Balanced);
+        let mut ac_reading = SettingReadState::default();
+        ac_reading.record(Ok(desired_mode));
+        let mut dc_reading = SettingReadState::default();
+        dc_reading.record(Ok(other_mode));
+
+        assert_comparison_target(
+            configured_mode_target(Some(decision), Some(1), true),
+            ComparisonTarget::Desired(desired_mode),
+        );
+        assert_comparison_target(
+            configured_mode_target(Some(decision), Some(1), false),
+            ComparisonTarget::NotTargeted,
+        );
+        assert_comparison_target(
+            configured_mode_target(Some(decision), Some(0), false),
+            ComparisonTarget::Desired(desired_mode),
+        );
+        assert_comparison_target(
+            configured_mode_target(Some(decision), Some(0), true),
+            ComparisonTarget::NotTargeted,
+        );
+        assert_eq!(
+            compare_actual_setting(
+                &ac_reading,
+                configured_mode_target(Some(decision), Some(1), true)
+            ),
+            PowerSettingComparison::Matches
+        );
+        assert_eq!(
+            compare_actual_setting(
+                &dc_reading,
+                configured_mode_target(Some(decision), Some(1), false)
+            ),
+            PowerSettingComparison::NotTargeted
+        );
+        assert_eq!(
+            compare_actual_setting(
+                &dc_reading,
+                configured_mode_target(Some(decision), Some(0), false)
+            ),
+            PowerSettingComparison::Differs
+        );
+        assert_eq!(
+            compare_actual_setting(
+                &ac_reading,
+                configured_mode_target(Some(decision), Some(0), true)
+            ),
+            PowerSettingComparison::NotTargeted
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mode_none_marks_both_configured_modes_intentionally_unchanged() {
+        let decision = PowerDecision {
+            plan: PowerPlan::UltimatePerformance,
+            mode: None,
+        };
+        let mut actual = SettingReadState::default();
+        actual.record(Ok(crate::power_management::power_mode_guid(
+            PowerMode::Balanced,
+        )));
+
+        for configured_for_ac in [true, false] {
+            let target = configured_mode_target(Some(decision), Some(1), configured_for_ac);
+            assert_comparison_target(target, ComparisonTarget::IntentionallyUnchanged);
+            assert_eq!(
+                compare_actual_setting(&actual, target),
+                PowerSettingComparison::IntentionallyUnchanged
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_comparison_target(actual: ComparisonTarget, expected: ComparisonTarget) {
+        let matches = match (actual, expected) {
+            (ComparisonTarget::Desired(actual), ComparisonTarget::Desired(expected)) => {
+                crate::power_management::guids_equal(&actual, &expected)
+            }
+            (
+                ComparisonTarget::IntentionallyUnchanged,
+                ComparisonTarget::IntentionallyUnchanged,
+            )
+            | (ComparisonTarget::NotTargeted, ComparisonTarget::NotTargeted)
+            | (ComparisonTarget::NoCurrentDecision, ComparisonTarget::NoCurrentDecision) => true,
+            _ => false,
+        };
+        assert!(matches, "comparison target did not match expectation");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_actual_reading_reports_only_a_stale_last_known_comparison() {
+        let desired = crate::power_management::power_plan_guid(PowerPlan::Balanced);
+        let mut actual = SettingReadState::default();
+        actual.record(Ok(desired));
+        actual.record(Err(io::Error::other("refresh failed")));
+
+        assert_eq!(
+            compare_actual_setting(&actual, ComparisonTarget::Desired(desired)),
+            PowerSettingComparison::StaleMatch
+        );
+        assert!(
+            actual
+                .display(crate::power_management::describe_power_plan_guid)
+                .contains("(stale; refresh failed)")
+        );
+
+        let other_plan = crate::power_management::power_plan_guid(PowerPlan::UltimatePerformance);
+        assert_eq!(
+            compare_actual_setting(&actual, ComparisonTarget::Desired(other_plan)),
+            PowerSettingComparison::StaleDiffers
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_and_unknown_actual_values_are_not_reported_as_matches() {
+        let desired_plan = crate::power_management::power_plan_guid(PowerPlan::Balanced);
+        let mut unavailable = SettingReadState::default();
+        unavailable.record(Err(io::Error::other("read failed")));
+        assert_eq!(
+            compare_actual_setting(&unavailable, ComparisonTarget::Desired(desired_plan)),
+            PowerSettingComparison::Unavailable
+        );
+
+        let unknown_guid = GUID::from_u128(0x12345678_1234_5678_1234_567812345678);
+        let mut unknown_plan = SettingReadState::default();
+        unknown_plan.record(Ok(unknown_guid));
+        assert_eq!(
+            compare_actual_setting(&unknown_plan, ComparisonTarget::Desired(desired_plan)),
+            PowerSettingComparison::Differs
+        );
+        assert!(
+            unknown_plan
+                .display(crate::power_management::describe_power_plan_guid)
+                .contains("Unknown")
+        );
+
+        let desired_mode = crate::power_management::power_mode_guid(PowerMode::Balanced);
+        let mut unknown_mode = SettingReadState::default();
+        unknown_mode.record(Ok(unknown_guid));
+        assert_eq!(
+            compare_actual_setting(&unknown_mode, ComparisonTarget::Desired(desired_mode)),
+            PowerSettingComparison::Differs
+        );
+        assert!(
+            unknown_mode
+                .display(crate::power_management::describe_power_mode_guid)
+                .contains("Unknown")
+        );
     }
 
     #[cfg(windows)]
@@ -1880,6 +2592,14 @@ mod tests {
                 .contains("(stale; refresh failed)")
         );
         assert!(
+            app.dashboard_diagnostics()
+                .iter()
+                .any(
+                    |diagnostic| diagnostic.source == "Actual active power plan read"
+                        && diagnostic.message.contains("baseline read failed")
+                )
+        );
+        assert!(
             app.actual_power_settings
                 .ac_power_mode
                 .latest_error
@@ -1896,6 +2616,7 @@ mod tests {
                 .latest_error
                 .is_none()
         );
+        assert!(app.dashboard_diagnostics().is_empty());
         assert!(
             !app.actual_power_settings
                 .active_power_plan
@@ -2305,6 +3026,60 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dashboard_comparison_decision_survives_successful_application_without_retry_state() {
+        let (app, decision) = app_with_successfully_applied_decision();
+
+        assert!(app.pending_power_decision.is_none());
+        assert_eq!(app.current_valid_power_decision(Some(4)), Some(decision));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_comparison_rejects_stale_or_invalid_decision_inputs() {
+        let (mut stale_scan, _) = app_with_successfully_applied_decision();
+        stale_scan.latest_process_scan_revision = Some(3);
+        assert_eq!(stale_scan.current_valid_power_decision(Some(4)), None);
+
+        let (mut stale_selection, _) = app_with_successfully_applied_decision();
+        stale_selection.expected_process_selection_revision = Some(3);
+        assert_eq!(stale_selection.current_valid_power_decision(Some(4)), None);
+
+        let (mut failed_scan, _) = app_with_successfully_applied_decision();
+        failed_scan.latest_process_error = Some("scan failed".to_owned());
+        assert_eq!(failed_scan.current_valid_power_decision(Some(4)), None);
+
+        let (mut failed_power_status, _) = app_with_successfully_applied_decision();
+        failed_power_status.latest_power_error = Some("power status failed".to_owned());
+        assert_eq!(
+            failed_power_status.current_valid_power_decision(Some(4)),
+            None
+        );
+
+        let (mut invalid_power_status, _) = app_with_successfully_applied_decision();
+        invalid_power_status.ac_line_status = Some(255);
+        assert_eq!(
+            invalid_power_status.current_valid_power_decision(Some(4)),
+            None
+        );
+
+        let (mut stale_power_status, _) = app_with_successfully_applied_decision();
+        stale_power_status.last_power_status_refresh =
+            Some(Instant::now() - POWER_STATUS_REFRESH_INTERVAL);
+        assert_eq!(
+            stale_power_status.current_valid_power_decision(Some(4)),
+            Some(PowerDecision {
+                plan: PowerPlan::Balanced,
+                mode: Some(PowerMode::Balanced),
+            })
+        );
+
+        let (mut changed_inputs, _) = app_with_successfully_applied_decision();
+        changed_inputs.ac_line_status = Some(0);
+        assert_eq!(changed_inputs.current_valid_power_decision(Some(4)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn coordinator_none_does_not_apply_when_inputs_change_but_decision_does_not() {
         let (mut app, state) = app_with_mock_backend([0; 3], [false; 3]);
         app.ac_line_status = Some(0);
@@ -2444,6 +3219,10 @@ mod tests {
                 .ac_power_mode
                 .is_some()
         );
+        assert!(app.dashboard_diagnostics().iter().any(|diagnostic| {
+            diagnostic.source == "Power-setting application: AC power mode"
+                && diagnostic.message == "setter failed for 1"
+        }));
         assert!(
             app.retry_wake_after(deadline - Duration::from_millis(1), Some(0))
                 .is_some()
@@ -2462,6 +3241,11 @@ mod tests {
                 .errors
                 .ac_power_mode
                 .is_none()
+        );
+        assert!(
+            !app.dashboard_diagnostics().iter().any(|diagnostic| {
+                diagnostic.source == "Power-setting application: AC power mode"
+            })
         );
         assert_eq!(app.power_retry_deadlines.ac_power_mode, None);
         assert!(!app.retry_failed_power_settings_if_due(
