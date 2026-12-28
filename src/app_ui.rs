@@ -606,10 +606,10 @@ impl PowerModeSwitcherApp {
     fn from_application(game_picker_application: GamePickerApplication) -> Self {
         #[cfg(windows)]
         {
-            return Self::from_application_with_backend(
+            Self::from_application_with_backend(
                 game_picker_application,
                 AppPowerSettingsBackend::default(),
-            );
+            )
         }
 
         #[cfg(not(windows))]
@@ -860,11 +860,13 @@ impl PowerModeSwitcherApp {
             return false;
         };
         let ac_line_status = pending.inputs.0;
-        let mut selected_settings = PowerSettingFlags::default();
-        selected_settings.active_power_plan = self
-            .power_retry_deadlines
-            .active_power_plan
-            .is_some_and(|deadline| deadline <= now);
+        let mut selected_settings = PowerSettingFlags {
+            active_power_plan: self
+                .power_retry_deadlines
+                .active_power_plan
+                .is_some_and(|deadline| deadline <= now),
+            ..Default::default()
+        };
         match (ac_line_status, pending.decision.mode) {
             (1, Some(_)) => {
                 selected_settings.ac_power_mode = self
@@ -1519,7 +1521,7 @@ impl PowerModeSwitcherApp {
                 ScrollArea::vertical()
                     .id_salt("xbox-candidate-list")
                     .max_height(list_height)
-                    .show(ui, |ui| show_candidates(ui));
+                    .show(ui, show_candidates);
             } else {
                 show_candidates(ui);
             }
@@ -1993,6 +1995,26 @@ fn desired_power_settings_summary(
         }
         None => format!("{plan} - Configured mode unchanged"),
     }
+}
+
+pub fn run(game_picker_application: GamePickerApplication) -> eframe::Result<()> {
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([720.0, 480.0])
+            .with_title("Power Mode Switcher"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Power Mode Switcher",
+        native_options,
+        Box::new(move |creation_context| {
+            Ok(Box::new(PowerModeSwitcherApp::new(
+                game_picker_application,
+                creation_context,
+            )?))
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -3574,24 +3596,4 @@ mod tests {
         });
         assert_eq!(app.feedback.as_ref().unwrap().0, FeedbackKind::Error);
     }
-}
-
-pub fn run(game_picker_application: GamePickerApplication) -> eframe::Result<()> {
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 480.0])
-            .with_title("Power Mode Switcher"),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "Power Mode Switcher",
-        native_options,
-        Box::new(move |creation_context| {
-            Ok(Box::new(PowerModeSwitcherApp::new(
-                game_picker_application,
-                creation_context,
-            )?))
-        }),
-    )
 }

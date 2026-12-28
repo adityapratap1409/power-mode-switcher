@@ -77,11 +77,8 @@ fn detect_from_version_string(value: &str) -> Option<KnownLauncher> {
 fn normalize(value: &str) -> String {
     value
         .chars()
-        .filter_map(|character| {
-            character
-                .is_ascii_alphanumeric()
-                .then(|| character.to_ascii_lowercase())
-        })
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
         .collect()
 }
 
@@ -132,7 +129,8 @@ fn read_windows_version_metadata(path: &Path) -> VersionMetadata {
         let bytes = unsafe {
             std::slice::from_raw_parts(translation_buffer.cast::<u8>(), translation_length as usize)
         };
-        translations.extend(bytes.chunks_exact(4).map(|pair| {
+        let (translation_chunks, _) = bytes.as_chunks::<4>();
+        translations.extend(translation_chunks.iter().map(|pair| {
             (
                 u16::from_ne_bytes([pair[0], pair[1]]),
                 u16::from_ne_bytes([pair[2], pair[3]]),
